@@ -300,12 +300,144 @@ def test_concurrency_burst() -> None:
     print(f"  并发突发耗时 {elapsed:.2f}s；轮询期间读到的判定版本集合: {sorted(set(reader_versions))}")
 
 
+def test_dedup_and_interleave() -> None:
+    print("\n[4] 重复合测单提速 + 交错换报复用（HTTP，核对求解次数）")
+    meters = [f"F{i:02d}" for i in range(1, 21)]  # 20 只表，单次枚举耗时可观
+
+    def enums() -> int:
+        code, body = call("GET", "/health")
+        assert code == 200, f"health code={code}"
+        return int(body["solve_enumerations"])
+
+    enum0 = enums()
+    code, batch = call("POST", "/api/batches", {"name": "dedup-fastpath", "meter_ids": meters})
+    check("提速批建批 -> 201", code == 201, f"code={code}")
+    bid = batch["id"]
+    check("建批计 1 次枚举", enums() == enum0 + 1, f"{enum0}->{enums()}")
+
+    def submit(no, connected, count, note="", timeout=120.0):
+        return call("POST", f"/api/batches/{bid}/rounds", {
+            "round_no": no,
+            "connected_meter_ids": connected,
+            "non_response_count": count,
+            "note": note,
+        }, timeout=timeout)
+
+    # R1 新约束：必须枚举
+    code, r1 = submit(1, meters[:10], 2, "R1")
+    check("R1 新约束 -> enumerated", code == 200 and r1["solve_mode"] == "enumerated",
+          f"code={code} mode={r1.get('solve_mode') if isinstance(r1, dict) else r1}")
+    enum1 = enums()
+    check("R1 枚举 +1", enum1 == enum0 + 2, f"{enum0}->{enum1}")
+
+    # 重复合测单：同轮次、同接入集合、同未应答台数
+    code, r1dup = submit(1, list(reversed(meters[:10])), 2, "重复合测单")
+    check("重复合测单 -> 200 action=replaced",
+          code == 200 and r1dup["action"] == "replaced", f"code={code}")
+    check("重复合测单 -> reused_current", r1dup["solve_mode"] == "reused_current",
+          r1dup["solve_mode"])
+    check("重复合测单未新增枚举", enums() == enum1, f"{enum1}->{enums()}")
+    check("重复合测单判定内容与 R1 一致", statuses(r1dup) == statuses(r1))
+    check("重复合测单仍发布新版本", r1dup["judgment_version"] == r1["judgment_version"] + 1)
+
+    # 跨轮相同约束：分别留档，判定只算一条约束
+    code, r2 = submit(2, meters[:10], 2, "与 R1 同约束")
+    check("跨轮相同约束 -> added + reused_current + constraint_count=1",
+          code == 200 and r2["action"] == "added"
+          and r2["solve_mode"] == "reused_current" and r2["constraint_count"] == 1,
+          f"code={code} body={str(r2)[:160]}")
+    check("跨轮相同约束未新增枚举", enums() == enum1, f"{enum1}->{enums()}")
+    code, rounds_body = call("GET", f"/api/batches/{bid}/rounds")
+    check("两份相同报告分别留档（R1/R2）",
+          [r["round_no"] for r in rounds_body["rounds"]] == [1, 2], str(rounds_body)[:200])
+
+    # 交错换报：A 提交新约束（需枚举）；窗口内 B 提交重复约束先入库生效；
+    # A 重试时合并约束集合与本笔已求解集合相同 -> 复用本笔结果（reused_cached）。
+    # 服务器配置 REVIEW_SOLVE_DELAY_MS（/health 的 solve_delay_ms >= 200）时，
+    # A 的枚举窗口被人工拉长，交错是确定性的；否则窗口只有约 0.15s，
+    # 本测试按尽力而为断言（不强制 reused_cached）。
+    code, health = call("GET", "/health")
+    delay_ms = int(health.get("solve_delay_ms", 0))
+    strict_interleave = delay_ms >= 200
+    print(f"  服务器 solve_delay_ms={delay_ms}，交错断言模式："
+          f"{'严格（确定性窗口）' if strict_interleave else '尽力而为（窗口约 0.15s）'}")
+
+    results: dict[str, tuple] = {}
+
+    def worker(name, fn):
+        def run() -> None:
+            results[name] = fn()
+        t = threading.Thread(target=run, name=name)
+        t.start()
+        return t
+
+    enum_pre = enums()
+    ta = worker("A", lambda: submit(3, meters[10:15], 1, "A 新约束慢枚举", timeout=180))
+    time.sleep(0.1)  # A 处于枚举窗口内（延迟模式下窗口 >= 0.2s）
+    tb = worker("B", lambda: submit(4, meters[:10], 2, "B 重复约束交错提交", timeout=180))
+    ta.join(timeout=240)
+    tb.join(timeout=240)
+
+    check("B 提交成功", results.get("B", (None,))[0] == 200, str(results.get("B"))[:200])
+    check("B 与现行约束集合相同 -> reused_current",
+          results["B"][1]["solve_mode"] == "reused_current",
+          str(results["B"][1].get("solve_mode")))
+    check("A 最终成功", results.get("A", (None,))[0] == 200, str(results.get("A"))[:200])
+    if strict_interleave:
+        check("A 复用本笔求解结果 -> reused_cached",
+              results["A"][1]["solve_mode"] == "reused_cached",
+              str(results["A"][1].get("solve_mode")))
+        check("交错全程枚举恰好 +1（仅 A 的首轮求解）",
+              enums() == enum_pre + 1, f"{enum_pre}->{enums()}")
+        check("A 的版本紧随 B（计入最新生效轮次）",
+              results["A"][1]["judgment_version"] == results["B"][1]["judgment_version"] + 1,
+              f"A={results['A'][1]['judgment_version']} B={results['B'][1]['judgment_version']}")
+    else:
+        a_mode = results["A"][1].get("solve_mode")
+        check("A 的 solve_mode 合法（enumerated/reused_cached 取决于交错时序）",
+              a_mode in ("enumerated", "reused_cached"), str(a_mode))
+        print(f"  提示：A solve_mode={a_mode}；设置 REVIEW_SOLVE_DELAY_MS>=200 "
+              "可确定性观察到 reused_cached")
+
+    # 交错后的最终一致性
+    code, cur = call("GET", f"/api/batches/{bid}/judgments")
+    code, rounds_body = call("GET", f"/api/batches/{bid}/rounds")
+    expected = solve(meters, rounds_body["rounds"])
+    check("交错后最终判定与独立求解完全一致",
+          statuses(cur) == {v.meter_id: v.status for v in expected.verdicts},
+          str(statuses(cur)))
+    check("R1..R4 均分别留档",
+          [r["round_no"] for r in rounds_body["rounds"]] == [1, 2, 3, 4])
+
+    # 删报：R2 的约束仍由 R1 保留 -> 沿用现行判定
+    enum_pre = enums()
+    code, d2 = call("DELETE", f"/api/batches/{bid}/rounds/2")
+    check("删报（约束仍由 R1 保留）-> reused_current",
+          code == 200 and d2["solve_mode"] == "reused_current",
+          f"code={code} mode={d2.get('solve_mode') if isinstance(d2, dict) else d2}")
+    check("该删报未新增枚举", enums() == enum_pre, f"{enum_pre}->{enums()}")
+
+    # 退回：与现行约束矛盾的提交 -> 409；为判定无解需且仅需 1 次枚举
+    enum_pre = enums()
+    before = call("GET", f"/api/batches/{bid}/judgments")[1]
+    code, bad = submit(5, meters[10:15], 0, "与 R3 矛盾")  # R3 要求恰 1 台未应答
+    check("矛盾提交 -> 409 NO_SOLUTION",
+          code == 409 and bad.get("detail", {}).get("code") == "NO_SOLUTION",
+          f"code={code} body={str(bad)[:200]}")
+    check("判定无解只需 1 次枚举（无重试浪费）",
+          enums() == enum_pre + 1, f"{enum_pre}->{enums()}")
+    after = call("GET", f"/api/batches/{bid}/judgments")[1]
+    check("退回后判定版本与内容不变",
+          after["version"] == before["version"] and statuses(after) == statuses(before))
+
+
 def main() -> int:
     print(f"目标服务: {BASE}")
     wait_health()
     test_validation()
     test_deduction_and_rollback()
     test_concurrency_burst()
+    test_dedup_and_interleave()
     print(f"\n===== self_test 结果: PASS={PASS} FAIL={FAIL} =====")
     return 1 if FAIL else 0
 

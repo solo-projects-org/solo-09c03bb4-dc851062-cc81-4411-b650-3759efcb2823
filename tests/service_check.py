@@ -309,11 +309,229 @@ def test_concurrent_interleave() -> None:
           [v["version"] for v in versions] == [1, 2, 3], str(versions))
 
 
+# --------------------------------------------------------------------------- #
+# 5. 重复约束去重与求解复用提速
+# --------------------------------------------------------------------------- #
+
+
+def test_dedup_fast_paths() -> None:
+    print("\n[5] 重复约束去重与求解复用提速（补报/换报/删报）")
+    path = fresh_db()
+    meters = [f"D{i}" for i in range(1, 7)]
+    batch = service.create_batch("提速批", meters, db_path=str(path))
+    bid = batch["id"]
+    base = solver.enumeration_count()  # 建批后的枚举计数基线
+
+    r1 = service.submit_round(
+        bid, round_no=1, connected_meter_ids=["D1", "D2", "D3"],
+        non_response_count=1, db_path=str(path),
+    )
+    check("R1 新约束 -> enumerated", r1["solve_mode"] == "enumerated", r1["solve_mode"])
+    check("R1 触发 1 次枚举", solver.enumeration_count() == base + 1,
+          f"count={solver.enumeration_count() - base}")
+    check("R1 约束数=1", r1["constraint_count"] == 1, str(r1["constraint_count"]))
+
+    # 重复合测单：同轮次、同接入集合、同未应答台数
+    r1dup = service.submit_round(
+        bid, round_no=1, connected_meter_ids=["D3", "D1", "D2"],
+        non_response_count=1, note="重复合测单", db_path=str(path),
+    )
+    check("重复合测单 -> action=replaced（按入库时轮次状态）",
+          r1dup["action"] == "replaced", r1dup["action"])
+    check("重复合测单 -> reused_current", r1dup["solve_mode"] == "reused_current",
+          r1dup["solve_mode"])
+    check("重复合测单未触发新枚举", solver.enumeration_count() == base + 1,
+          f"count={solver.enumeration_count() - base}")
+    check("重复合测单仍发布新版本并计入流水",
+          r1dup["judgment_version"] == r1["judgment_version"] + 1)
+    check("重复合测单判定内容与上一版一致", status_map(r1dup) == status_map(r1))
+
+    # 不同轮号、相同（接入集合, 台数）：分别留档，判定只算一条约束
+    r2 = service.submit_round(
+        bid, round_no=2, connected_meter_ids=["D2", "D3", "D1"],
+        non_response_count=1, note="与 R1 同约束", db_path=str(path),
+    )
+    check("跨轮相同约束 -> action=added", r2["action"] == "added", r2["action"])
+    check("跨轮相同约束 -> reused_current", r2["solve_mode"] == "reused_current",
+          r2["solve_mode"])
+    check("跨轮相同约束未触发新枚举", solver.enumeration_count() == base + 1)
+    check("跨轮相同约束回执 constraint_count=1（只算一条约束）",
+          r2["constraint_count"] == 1, str(r2["constraint_count"]))
+    rounds_now = service.list_rounds(bid, db_path=str(path))
+    check("两份相同报告分别留档（R1/R2 都在）",
+          [r["round_no"] for r in rounds_now] == [1, 2], str(rounds_now))
+
+    # 换报成新约束 -> 必须重枚举
+    r2rep = service.submit_round(
+        bid, round_no=2, connected_meter_ids=["D4"],
+        non_response_count=0, db_path=str(path),
+    )
+    check("换报为新约束 -> enumerated", r2rep["solve_mode"] == "enumerated",
+          r2rep["solve_mode"])
+    check("换报新约束枚举 +1", solver.enumeration_count() == base + 2,
+          f"count={solver.enumeration_count() - base}")
+    check("换报后约束数=2", r2rep["constraint_count"] == 2)
+
+    # 再补一轮与 R2 相同的约束（留档后约束集合不变）
+    r3 = service.submit_round(
+        bid, round_no=3, connected_meter_ids=["D4"],
+        non_response_count=0, note="与 R2 同约束", db_path=str(path),
+    )
+    check("R3 与 R2 同约束 -> reused_current", r3["solve_mode"] == "reused_current",
+          r3["solve_mode"])
+    check("R3 未触发新枚举", solver.enumeration_count() == base + 2)
+
+    # 换报：旧约束仍由别轮保留、新约束也已存在 -> 约束集合不变，沿用现行判定
+    r3rep = service.submit_round(
+        bid, round_no=3, connected_meter_ids=["D1", "D2", "D3"],
+        non_response_count=1, note="换报成与 R1 相同的约束", db_path=str(path),
+    )
+    check("换报（旧约束由 R2 保留、新约束与 R1 相同）-> reused_current",
+          r3rep["solve_mode"] == "reused_current", r3rep["solve_mode"])
+    check("该换报未触发新枚举", solver.enumeration_count() == base + 2)
+    check("该换报后约束数仍为 2", r3rep["constraint_count"] == 2,
+          str(r3rep["constraint_count"]))
+    check("该换报判定内容与上一版一致", status_map(r3rep) == status_map(r3))
+
+    # 删报：被删轮次的约束仍由别轮保留 -> 沿用现行判定
+    d3 = service.delete_round(bid, 3, db_path=str(path))
+    check("删报（约束仍由 R1 保留）-> reused_current",
+          d3["solve_mode"] == "reused_current", d3["solve_mode"])
+    check("该删报未触发新枚举", solver.enumeration_count() == base + 2)
+    check("删报后判定内容不变", status_map(d3) == status_map(r3rep))
+
+    # 删报：删掉唯一约束 -> 必须重枚举
+    d2 = service.delete_round(bid, 2, db_path=str(path))
+    check("删报（约束唯一）-> enumerated", d2["solve_mode"] == "enumerated",
+          d2["solve_mode"])
+    check("该删报枚举 +1", solver.enumeration_count() == base + 3,
+          f"count={solver.enumeration_count() - base}")
+
+    d1 = service.delete_round(bid, 1, db_path=str(path))
+    check("删掉最后一条约束 -> enumerated", d1["solve_mode"] == "enumerated",
+          d1["solve_mode"])
+    check("枚举再 +1", solver.enumeration_count() == base + 4,
+          f"count={solver.enumeration_count() - base}")
+    check("全部约束删完后回到全待单测",
+          all(v == "pending_single_test" for v in status_map(d1).values()),
+          str(status_map(d1)))
+
+    hist = service.list_round_history(bid, db_path=str(path))
+    actions = [(h["round_no"], h["action"]) for h in hist]
+    check("流水完整留档：3 次 added、3 次 replaced、3 次 deleted",
+          actions == [(1, "added"), (1, "replaced"), (2, "added"),
+                      (2, "replaced"), (3, "added"), (3, "replaced"),
+                      (3, "deleted"), (2, "deleted"), (1, "deleted")],
+          str(actions))
+
+
+# --------------------------------------------------------------------------- #
+# 6. 交错换报：别笔只改流水不改约束集合时，复用本笔求解结果
+# --------------------------------------------------------------------------- #
+
+
+def test_interleaved_reuse_cached() -> None:
+    print("\n[6] 交错换报：别笔改变现行约束但本笔集合不变 -> 复用本笔求解")
+    path = fresh_db()
+    meters = [f"E{i}" for i in range(1, 9)]
+    batch = service.create_batch("交错复用批", meters, db_path=str(path))
+    bid = batch["id"]
+    service.submit_round(
+        bid, round_no=1, connected_meter_ids=["E1", "E2"],
+        non_response_count=1, db_path=str(path),
+    )
+
+    real_solve = solver.solve
+    gate = {"delayed": False}
+    a_solving = threading.Event()
+    release_a = threading.Event()
+
+    def slow_solve(meter_ids, rounds):  # noqa: ANN001
+        # 只拖慢 A 的求解（合并轮次中含第 2 轮的那一次）
+        if any(r.get("round_no") == 2 for r in rounds) and not gate["delayed"]:
+            gate["delayed"] = True
+            a_solving.set()
+            release_a.wait(timeout=15)
+        return real_solve(meter_ids, rounds)
+
+    solver.solve = slow_solve  # type: ignore[assignment]
+    outcome: dict[str, dict] = {}
+
+    def thread_a() -> None:
+        try:
+            outcome["A"] = service.submit_round(
+                bid, round_no=2, connected_meter_ids=["E3", "E4"],
+                non_response_count=1, db_path=str(path),
+            )
+        except Exception as exc:  # noqa: BLE001
+            outcome["A_error"] = repr(exc)
+
+    def thread_b() -> None:
+        try:
+            # 与 R1 完全相同的约束：只加流水、不改约束集合
+            outcome["B"] = service.submit_round(
+                bid, round_no=3, connected_meter_ids=["E2", "E1"],
+                non_response_count=1, note="重复约束交错提交", db_path=str(path),
+            )
+        except Exception as exc:  # noqa: BLE001
+            outcome["B_error"] = repr(exc)
+
+    enum_before = solver.enumeration_count()
+    ta = threading.Thread(target=thread_a, name="A-round2")
+    ta.start()
+    check("A 已进入锁外求解", a_solving.wait(5))
+
+    tb = threading.Thread(target=thread_b, name="B-round3")
+    tb.start()
+    tb.join(timeout=30)
+    check("B 在 A 求解期间先完成提交",
+          not tb.is_alive() and "B" in outcome and "B_error" not in outcome,
+          str(outcome))
+    check("B 与现行约束集合相同 -> reused_current",
+          outcome.get("B", {}).get("solve_mode") == "reused_current",
+          str(outcome.get("B", {}).get("solve_mode")))
+    check("B 生效时未触发任何枚举（A 的求解仍在锁外进行）",
+          solver.enumeration_count() == enum_before,
+          f"count={solver.enumeration_count() - enum_before}")
+
+    release_a.set()
+    ta.join(timeout=30)
+    solver.solve = real_solve  # 还原
+
+    check("A 最终完成且无异常",
+          not ta.is_alive() and "A" in outcome and "A_error" not in outcome,
+          str(outcome))
+    check("A 复用本笔求解结果 -> reused_cached",
+          outcome.get("A", {}).get("solve_mode") == "reused_cached",
+          str(outcome.get("A", {}).get("solve_mode")))
+    check("A 全程只枚举过 1 次（重试未重算）",
+          solver.enumeration_count() == enum_before + 1,
+          f"count={solver.enumeration_count() - enum_before}")
+    check("A 的版本紧随 B（计入最新生效轮次）",
+          outcome["A"]["judgment_version"] == outcome["B"]["judgment_version"] + 1,
+          f"A={outcome['A']['judgment_version']} B={outcome['B']['judgment_version']}")
+
+    final_rounds = service.list_rounds(bid, db_path=str(path))
+    final_view = service.get_judgments(bid, db_path=str(path))
+    expected = real_solve(meters, final_rounds)
+    check("最终判定与全部轮次的独立求解完全一致",
+          status_map(final_view) == {v.meter_id: v.status for v in expected.verdicts},
+          f"{status_map(final_view)}")
+    check("三轮报告均分别留档", [r["round_no"] for r in final_rounds] == [1, 2, 3])
+    hist = service.list_round_history(bid, db_path=str(path))
+    check("流水按实际入库顺序记录 R1/R3(B)/R2(A)",
+          [(h["round_no"], h["action"]) for h in hist]
+          == [(1, "added"), (3, "added"), (2, "added")],
+          str([(h["round_no"], h["action"]) for h in hist]))
+
+
 def main() -> int:
     test_solver_rules()
     test_infeasible_rollback()
     test_save_failure_rollback()
     test_concurrent_interleave()
+    test_dedup_fast_paths()
+    test_interleaved_reuse_cached()
     print(f"\n===== service_check 结果: PASS={PASS} FAIL={FAIL} =====")
     return 1 if FAIL else 0
 

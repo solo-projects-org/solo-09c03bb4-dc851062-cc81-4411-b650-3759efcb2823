@@ -10,6 +10,10 @@ services:
     environment:
       # SQLite 数据库文件放在挂载卷中，容器重建后报告与判定仍在
       REVIEW_DB_PATH: /data/review.db
+      # 演示/试跑用：全枚举求解前的人工延迟（毫秒），便于用
+      # scripts/demo_fastpath.sh 观察“枚举期间别笔提交先生效”的交错场景；
+      # 生产部署可改为 "0" 或删除该行
+      REVIEW_SOLVE_DELAY_MS: "300"
     volumes:
       - ./data:/data
     restart: unless-stopped

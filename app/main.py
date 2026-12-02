@@ -25,7 +25,7 @@ from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from . import __version__, config, service
+from . import __version__, config, service, solver
 from .schemas import BatchCreate, RoundReportIn
 
 
@@ -122,6 +122,11 @@ def health():
         "version": __version__,
         "db_path": str(config.DB_PATH),
         "max_meters": config.MAX_METERS,
+        # 本进程实际执行全枚举求解的累计次数（约束复用的提交不计入），
+        # 用于核对“相同约束集合不重枚举”的提速效果
+        "solve_enumerations": solver.enumeration_count(),
+        # 全枚举前的人工延迟（毫秒，默认 0；仅演示/确定性并发测试用）
+        "solve_delay_ms": config.SOLVE_DELAY_MS,
     }
 
 

@@ -9,18 +9,35 @@
    基于最新已生效报告重新求解后重试（乐观并发 + 重试）。
 3. 版本守卫通过后，在**同一个事务**里写入轮次报告（含历史）、新判定版本
    与全部判定行，并推进 ``current_version`` 指针；报告与判定要么一起生效，
-   要么一起回滚。
+   要么一起回滚。操作类型（补报 added / 换报 replaced）在写事务内按实际
+   入库时的轮次状态判定，回执与流水均记录该结果。
 4. 若合并约束无解，或任何保存步骤失败，事务 ROLLBACK，本笔提交不留痕迹，
    查询继续读到上一个已生效版本的报告与判定。
+
+求解提速策略（判定只与去重后的约束集合有关）
+------------------------------------------
+约束 =（接入表集合, 未应答台数）。相同约束的报告分别留档，但判定时只算
+一条；空接入且计数为 0 的恒真约束不计。每次提交按序尝试：
+
+1. **沿用现行判定**：合并后的约束集合与现行已生效集合相同
+   （典型：重复合测单、跨轮重复约束、删除仍被别轮保留的约束），
+   直接复制现行判定版本内容，不枚举；
+2. **复用本笔求解**：发布重试时，若按最新轮次合并的约束集合与本笔
+   已经求解过的集合相同（期间别笔提交只改了流水、没改约束集合），
+   即使现行约束已被别笔改变，也复用本笔的求解结果，不再枚举；
+3. 其余情况重新枚举（``solver.solve``，内部对约束去重）。
+
+实际枚举次数可用 ``solver.enumeration_count()``（/health 暴露）核对。
 """
 
 from __future__ import annotations
 
 import json
 import sqlite3
+import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 from . import config, solver
 from .db import connect, init_db  # noqa: F401  (init_db 供 main 启动调用)
@@ -287,6 +304,72 @@ def _get_batch_row(conn: sqlite3.Connection, batch_id: str) -> Optional[sqlite3.
     ).fetchone()
 
 
+def _maybe_delay_solve() -> None:
+    """全枚举前的人工延迟（仅演示/测试用，默认 0，见 config.SOLVE_DELAY_MS）。
+
+    睡眠期间释放 GIL，同批其他提交可不受干扰地先生效，从而确定性演示
+    “枚举期间别笔先提交、本笔重试复用求解结果”的交错场景。
+    """
+    if config.SOLVE_DELAY_MS > 0:
+        time.sleep(config.SOLVE_DELAY_MS / 1000.0)
+
+
+# --------------------------------------------------------------------------- #
+# 约束集合签名与判定复用
+# --------------------------------------------------------------------------- #
+
+
+def constraint_signature(rounds: Sequence[Mapping[str, Any]]) -> frozenset:
+    """轮次列表的约束签名：去重后的 (接入表集合, 未应答台数) 集合。
+
+    与轮号、备注、提交顺序无关；空接入且计数为 0 的恒真约束不计入。
+    签名相同 <=> 可行解集合相同 <=> 判定结果相同，因此可安全复用判定。
+    """
+    sig: set[tuple[tuple[str, ...], int]] = set()
+    for report in rounds:
+        connected = tuple(sorted(report["connected_meter_ids"]))
+        count = int(report["non_response_count"])
+        if not connected and count == 0:
+            continue  # 恒真约束，与 solver.build_constraints 保持一致
+        sig.add((connected, count))
+    return frozenset(sig)
+
+
+def _load_result_from_version(
+    conn: sqlite3.Connection, batch: dict[str, Any], version: int
+) -> solver.SolveResult:
+    """把某个已生效判定版本还原为 SolveResult（约束集合未变时沿用判定）。"""
+    version_row = conn.execute(
+        "SELECT solution_count FROM judgment_versions "
+        "WHERE batch_id = ? AND version = ?",
+        (batch["id"], version),
+    ).fetchone()
+    if version_row is None:  # 防御性兜底：事务不变量保证不会发生
+        raise NotFoundError(f"判定版本不存在: batch={batch['id']} version={version}")
+    rows = conn.execute(
+        "SELECT * FROM judgments WHERE batch_id = ? AND version = ?",
+        (batch["id"], version),
+    ).fetchall()
+    by_meter = {row["meter_id"]: row for row in rows}
+    verdicts: list[solver.MeterVerdict] = []
+    for meter_id in batch["meter_ids"]:
+        row = by_meter[meter_id]
+        verdicts.append(
+            solver.MeterVerdict(
+                meter_id=meter_id,
+                status=row["status"],
+                possible_responded=bool(row["possible_responded"]),
+                possible_non_responded=bool(row["possible_non_responded"]),
+                reason=row["reason"],
+            )
+        )
+    return solver.SolveResult(
+        feasible=True,
+        solution_count=version_row["solution_count"],
+        verdicts=verdicts,
+    )
+
+
 # --------------------------------------------------------------------------- #
 # 批次
 # --------------------------------------------------------------------------- #
@@ -533,8 +616,12 @@ def submit_round(
     """提交一轮报告：round_no 不存在即补报，已存在即换报。
 
     成功时报告与新判定版本在同一事务生效；无解或保存失败时整笔退回。
+    提速：约束集合与现行相同则沿用现行判定；与本笔已求解集合相同则复用
+    本笔结果；其余情况重新枚举。操作类型按实际入库时的轮次状态记录。
     """
     path = db_path or str(config.DB_PATH)
+    solved_sig: Optional[frozenset] = None
+    solved_result: Optional[solver.SolveResult] = None
 
     for _attempt in range(config.PUBLISH_MAX_ATTEMPTS):
         conn = connect(path)
@@ -560,14 +647,30 @@ def submit_round(
                 ).fetchall()
             ]
             version_seen = batch["current_version"]
-            existed = any(r["round_no"] == proposal["round_no"] for r in rounds)
-            action = "replaced" if existed else "added"
 
-            # 基于“当前已生效轮次 + 本笔提交”在锁外求解
+            # 基于“当前已生效轮次 + 本笔提交”得到合并约束集合
             merged = [r for r in rounds if r["round_no"] != proposal["round_no"]]
             merged.append(proposal)
             merged.sort(key=lambda r: r["round_no"])
-            result = solver.solve(batch["meter_ids"], merged)
+
+            current_sig = constraint_signature(rounds)
+            merged_sig = constraint_signature(merged)
+
+            if merged_sig == current_sig:
+                # 约束集合未变（重复合测单/跨轮重复约束等）：沿用现行判定
+                result = _load_result_from_version(conn, batch, version_seen)
+                solve_mode = "reused_current"
+            elif solved_sig is not None and merged_sig == solved_sig:
+                # 与本笔已求解的集合相同（别笔只改了流水）：复用本笔求解结果
+                result = solved_result
+                solve_mode = "reused_cached"
+            else:
+                # 其余情况：锁外重枚举（不持有写锁，别笔仍可先生效）
+                _maybe_delay_solve()
+                result = solver.solve(batch["meter_ids"], merged)
+                solved_sig = merged_sig
+                solved_result = result
+                solve_mode = "enumerated"
 
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -610,7 +713,13 @@ def submit_round(
                 connected_json = json.dumps(
                     proposal["connected_meter_ids"], ensure_ascii=False
                 )
-                if existed:
+                # 操作类型按实际入库时的轮次状态判定（守卫保证与读时一致）
+                existed_row = conn.execute(
+                    "SELECT 1 FROM round_reports WHERE batch_id = ? AND round_no = ?",
+                    (batch_id, proposal["round_no"]),
+                ).fetchone()
+                action = "replaced" if existed_row is not None else "added"
+                if existed_row is not None:
                     conn.execute(
                         """
                         UPDATE round_reports
@@ -648,6 +757,7 @@ def submit_round(
                         ),
                     )
 
+                # 本笔操作计入最新生效版本：版本号在实际入库时推进
                 new_version = version_seen + 1
                 conn.execute(
                     """
@@ -691,6 +801,9 @@ def submit_round(
                 "round": proposal,
                 "judgment_version": new_version,
                 "effective_at": now,
+                "solve_mode": solve_mode,
+                "round_count": len(merged),
+                "constraint_count": len(merged_sig),
                 "solution_count": result.solution_count,
                 "summary": solver.summarize(result.verdicts),
                 "judgments": [_judgment_item(v) for v in result.verdicts],
@@ -727,6 +840,7 @@ def recompute_batch(
                 ).fetchall()
             ]
             version_seen = batch["current_version"]
+            _maybe_delay_solve()
             result = solver.solve(batch["meter_ids"], rounds)
 
             conn.execute("BEGIN IMMEDIATE")
@@ -773,8 +887,10 @@ def recompute_batch(
                 "batch_id": batch_id,
                 "action": "recomputed",
                 "round_count": len(rounds),
+                "constraint_count": len(constraint_signature(rounds)),
                 "judgment_version": new_version,
                 "effective_at": now,
+                "solve_mode": "enumerated",  # 人工复核入口：始终重新枚举
                 "solution_count": result.solution_count,
                 "summary": solver.summarize(result.verdicts),
                 "judgments": [_judgment_item(v) for v in result.verdicts],
@@ -788,10 +904,16 @@ def recompute_batch(
 def delete_round(
     batch_id: str, round_no: int, *, db_path: Optional[str] = None
 ) -> dict[str, Any]:
-    """删除一轮报告并重算判定（同样原子生效 / 失败退回）。"""
+    """删除一轮报告并重算判定（同样原子生效 / 失败退回）。
+
+    提速：若被删轮次的约束仍由其他轮次保留（约束集合不变），直接沿用
+    现行判定；重试时与本笔已求解集合相同则复用；其余情况重新枚举。
+    """
     path = db_path or str(config.DB_PATH)
     if isinstance(round_no, bool) or not isinstance(round_no, int) or round_no < 1:
         raise RequestValidationError("round_no 必须是正整数")
+    solved_sig: Optional[frozenset] = None
+    solved_result: Optional[solver.SolveResult] = None
 
     for _attempt in range(config.PUBLISH_MAX_ATTEMPTS):
         conn = connect(path)
@@ -817,7 +939,24 @@ def delete_round(
             ]
             version_seen = batch["current_version"]
             merged = [r for r in rounds if r["round_no"] != round_no]
-            result = solver.solve(batch["meter_ids"], merged)
+
+            current_sig = constraint_signature(rounds)
+            merged_sig = constraint_signature(merged)
+
+            if merged_sig == current_sig:
+                # 被删轮次的约束仍由别轮保留：约束集合不变，沿用现行判定
+                result = _load_result_from_version(conn, batch, version_seen)
+                solve_mode = "reused_current"
+            elif solved_sig is not None and merged_sig == solved_sig:
+                # 与本笔已求解的集合相同：复用本笔求解结果
+                result = solved_result
+                solve_mode = "reused_cached"
+            else:
+                _maybe_delay_solve()
+                result = solver.solve(batch["meter_ids"], merged)
+                solved_sig = merged_sig
+                solved_result = result
+                solve_mode = "enumerated"
 
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -882,6 +1021,9 @@ def delete_round(
                 "round_no": round_no,
                 "judgment_version": new_version,
                 "effective_at": now,
+                "solve_mode": solve_mode,
+                "round_count": len(merged),
+                "constraint_count": len(merged_sig),
                 "solution_count": result.solution_count,
                 "summary": solver.summarize(result.verdicts),
                 "judgments": [_judgment_item(v) for v in result.verdicts],

@@ -24,6 +24,7 @@
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
@@ -73,16 +74,47 @@ def build_constraints(
     meter_ids: Sequence[str],
     rounds: Sequence[Mapping[str, Any]],
 ) -> list[tuple[int, int, int]]:
-    """把轮次报告转成 ``(round_no, connected_mask, non_response_count)``。"""
+    """把轮次报告转成 ``(round_no, connected_mask, non_response_count)``。
+
+    判定时相同约束只算一条：接入表集合与未应答台数都相同的报告，
+    对解集的限制完全等价，这里去重只保留首次出现的一条（报告本身仍
+    在业务层分别留档）；恒真约束（接入 0 台、未应答 0 台）直接丢弃。
+    去重不改变可行解集合与判定结果，只减少每次枚举要检查的约束条数。
+    """
     index = {meter_id: i for i, meter_id in enumerate(meter_ids)}
     constraints: list[tuple[int, int, int]] = []
+    seen: set[tuple[int, int]] = set()
     for report in rounds:
         round_no, connected, count = _round_fields(report)
         mask = 0
         for meter_id in connected:
             mask |= 1 << index[meter_id]
+        key = (mask, count)
+        if key in seen:
+            continue  # 相同（接入集合, 未应答台数）只算一条约束
+        seen.add(key)
+        if mask == 0 and count == 0:
+            continue  # 恒真约束，不影响解集
         constraints.append((round_no, mask, count))
     return constraints
+
+
+# --------------------------------------------------------------------------- #
+# 枚举计数（核对求解次数用）
+# --------------------------------------------------------------------------- #
+
+_enum_lock = threading.Lock()
+_enum_count = 0
+
+
+def enumeration_count() -> int:
+    """本进程截至目前实际执行全枚举（``solve``）的次数。
+
+    约束集合未变而沿用/复用判定的提交不会调用 ``solve``，因此该计数
+    可用于核对提速效果；进程重启后归零。
+    """
+    with _enum_lock:
+        return _enum_count
 
 
 def solve(
@@ -92,7 +124,13 @@ def solve(
     """枚举所有满足各轮计数的全局状态，给出每只表的确定性判定。
 
     调用方需保证 connected_meter_ids 均属于 meter_ids 且计数合法。
+    相同（接入集合, 未应答台数）的轮次约束在 ``build_constraints``
+    中已去重，只算一条。
     """
+    global _enum_count
+    with _enum_lock:
+        _enum_count += 1
+
     m = len(meter_ids)
     constraints = build_constraints(meter_ids, rounds)
     full_mask = (1 << m) - 1
